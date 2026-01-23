@@ -3,3 +3,6 @@ pandas
 sqlalchemy
 streamlit-option-menu
 mysql-connector-python
+plotly
+openpyxl
+reportlab

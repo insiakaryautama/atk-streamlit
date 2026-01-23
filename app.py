@@ -1,8 +1,17 @@
 import streamlit as st
 import pandas as pd
-from sqlalchemy import text
-from datetime import datetime
+from sqlalchemy import text, func
+from datetime import datetime, timedelta
 import time
+import plotly.express as px
+import plotly.graph_objects as go
+from io import BytesIO
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter, A4
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 
 # Import Database functions
 from database import get_db_session, init_db, seed_db, User, Company, Product, Category, UOM, Partner, Stock, Warehouse, TransactionHead, TransactionDetail
@@ -51,6 +60,497 @@ def logout():
     st.session_state.username = None
     st.rerun()
 
+# --- Export Functions ---
+def export_to_excel(df, sheet_name="Data", company_name="", report_title=""):
+    """Export DataFrame to Excel with formatting"""
+    output = BytesIO()
+    
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        # Write company info and title
+        start_row = 0
+        if company_name:
+            pd.DataFrame([["Perusahaan:", company_name]]).to_excel(
+                writer, sheet_name=sheet_name, index=False, header=False, startrow=start_row
+            )
+            start_row += 1
+        
+        if report_title:
+            pd.DataFrame([[report_title]]).to_excel(
+                writer, sheet_name=sheet_name, index=False, header=False, startrow=start_row
+            )
+            start_row += 1
+        
+        pd.DataFrame([["Tanggal Export:", datetime.now().strftime("%Y-%m-%d %H:%M:%S")]]).to_excel(
+            writer, sheet_name=sheet_name, index=False, header=False, startrow=start_row
+        )
+        start_row += 2
+        
+        # Write data
+        df.to_excel(writer, sheet_name=sheet_name, index=False, startrow=start_row)
+        
+        # Format worksheet
+        worksheet = writer.sheets[sheet_name]
+        
+        # Auto-adjust column widths
+        for idx, col in enumerate(df.columns, 1):
+            max_length = max(
+                df[col].astype(str).apply(len).max(),
+                len(str(col))
+            ) + 2
+            worksheet.column_dimensions[chr(64 + idx)].width = min(max_length, 50)
+    
+    output.seek(0)
+    return output
+
+def export_sales_to_pdf(data_list, total_sales, total_profit, company_name, start_date, end_date):
+    """Export sales report to PDF"""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=18)
+    
+    elements = []
+    styles = getSampleStyleSheet()
+    
+    # Custom styles
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=16,
+        textColor=colors.HexColor('#1f77b4'),
+        spaceAfter=12,
+        alignment=TA_CENTER
+    )
+    
+    subtitle_style = ParagraphStyle(
+        'CustomSubtitle',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.grey,
+        spaceAfter=20,
+        alignment=TA_CENTER
+    )
+    
+    # Header
+    elements.append(Paragraph(company_name, title_style))
+    elements.append(Paragraph("LAPORAN PENJUALAN", styles['Heading2']))
+    elements.append(Paragraph(f"Periode: {start_date.strftime('%d/%m/%Y')} - {end_date.strftime('%d/%m/%Y')}", subtitle_style))
+    elements.append(Spacer(1, 0.2*inch))
+    
+    # Summary table
+    summary_data = [
+        ['Ringkasan Laporan'],
+        ['Total Penjualan:', f"Rp {total_sales:,.0f}"],
+        ['Total Profit (Est):', f"Rp {total_profit:,.0f}"],
+        ['Margin Profit:', f"{(total_profit/total_sales*100 if total_sales > 0 else 0):.2f}%"]
+    ]
+    
+    summary_table = Table(summary_data, colWidths=[3*inch, 2.5*inch])
+    summary_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1f77b4')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 12),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+        ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+        ('FONTNAME', (0, 1), (0, -1), 'Helvetica-Bold'),
+    ]))
+    
+    elements.append(summary_table)
+    elements.append(Spacer(1, 0.3*inch))
+    
+    # Detail table
+    elements.append(Paragraph("Detail Transaksi", styles['Heading3']))
+    elements.append(Spacer(1, 0.1*inch))
+    
+    # Prepare data
+    table_data = [['No', 'Invoice', 'Tanggal', 'Total', 'Profit (Est)']]
+    
+    for idx, item in enumerate(data_list, 1):
+        table_data.append([
+            str(idx),
+            item['Invoice'],
+            item['Tanggal'].strftime('%d/%m/%Y %H:%M'),
+            f"Rp {item['Total']:,.0f}",
+            f"Rp {item['Profit (Est)']:,.0f}"
+        ])
+    
+    detail_table = Table(table_data, colWidths=[0.5*inch, 1.5*inch, 1.8*inch, 1.5*inch, 1.5*inch])
+    detail_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#3498db')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 10),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+        ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+        ('FONTSIZE', (0, 1), (-1, -1), 8),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.lightgrey]),
+    ]))
+    
+    elements.append(detail_table)
+    
+    # Footer
+    elements.append(Spacer(1, 0.3*inch))
+    footer_text = f"Dicetak pada: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"
+    elements.append(Paragraph(footer_text, subtitle_style))
+    
+    doc.build(elements)
+    buffer.seek(0)
+    return buffer
+
+def export_stock_to_pdf(data_list, company_name):
+    """Export stock report to PDF"""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=18)
+    
+    elements = []
+    styles = getSampleStyleSheet()
+    
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=16,
+        textColor=colors.HexColor('#1f77b4'),
+        spaceAfter=12,
+        alignment=TA_CENTER
+    )
+    
+    subtitle_style = ParagraphStyle(
+        'CustomSubtitle',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.grey,
+        spaceAfter=20,
+        alignment=TA_CENTER
+    )
+    
+    # Header
+    elements.append(Paragraph(company_name, title_style))
+    elements.append(Paragraph("LAPORAN STOK BARANG", styles['Heading2']))
+    elements.append(Paragraph(f"Per Tanggal: {datetime.now().strftime('%d/%m/%Y %H:%M')}", subtitle_style))
+    elements.append(Spacer(1, 0.2*inch))
+    
+    # Summary
+    total_items = len(data_list)
+    low_stock = len([d for d in data_list if d['Status'] == 'Low Stock'])
+    
+    summary_data = [
+        ['Ringkasan Stok'],
+        ['Total Item:', str(total_items)],
+        ['Low Stock:', str(low_stock)],
+        ['Stok Aman:', str(total_items - low_stock)]
+    ]
+    
+    summary_table = Table(summary_data, colWidths=[3*inch, 2.5*inch])
+    summary_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1f77b4')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 12),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+        ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+        ('FONTNAME', (0, 1), (0, -1), 'Helvetica-Bold'),
+    ]))
+    
+    elements.append(summary_table)
+    elements.append(Spacer(1, 0.3*inch))
+    
+    # Detail table
+    elements.append(Paragraph("Detail Stok", styles['Heading3']))
+    elements.append(Spacer(1, 0.1*inch))
+    
+    table_data = [['No', 'Gudang', 'SKU', 'Nama Barang', 'Qty', 'Min', 'Status']]
+    
+    for idx, item in enumerate(data_list, 1):
+        table_data.append([
+            str(idx),
+            item['Gudang'],
+            item['SKU'],
+            item['Nama Barang'][:30],  # Limit length
+            str(item['Qty']),
+            str(item['Min Stok']),
+            item['Status']
+        ])
+    
+    detail_table = Table(table_data, colWidths=[0.4*inch, 1*inch, 1*inch, 2.2*inch, 0.6*inch, 0.6*inch, 1*inch])
+    detail_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#3498db')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 9),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+        ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+        ('FONTSIZE', (0, 1), (-1, -1), 7),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.lightgrey]),
+    ]))
+    
+    elements.append(detail_table)
+    
+    # Footer
+    elements.append(Spacer(1, 0.3*inch))
+    footer_text = f"Dicetak pada: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"
+    elements.append(Paragraph(footer_text, subtitle_style))
+    
+    doc.build(elements)
+    buffer.seek(0)
+    return buffer
+
+# --- Dashboard Page ---
+def dashboard_page():
+    st.title("📊 Dashboard - Sistem Manajemen ATK & POS")
+    
+    session = get_session()
+    company_id = st.session_state.company_id
+    
+    # Get company info
+    company = session.query(Company).get(company_id)
+    st.markdown(f"### {company.name}")
+    
+    # Date range selector
+    col_d1, col_d2 = st.columns(2)
+    with col_d1:
+        date_range = st.selectbox("Periode", ["Hari Ini", "7 Hari Terakhir", "30 Hari Terakhir", "Bulan Ini", "Tahun Ini"])
+    
+    # Calculate date range
+    today = datetime.now()
+    if date_range == "Hari Ini":
+        start_date = datetime.combine(today.date(), datetime.min.time())
+        end_date = datetime.combine(today.date(), datetime.max.time())
+    elif date_range == "7 Hari Terakhir":
+        start_date = today - timedelta(days=7)
+        end_date = today
+    elif date_range == "30 Hari Terakhir":
+        start_date = today - timedelta(days=30)
+        end_date = today
+    elif date_range == "Bulan Ini":
+        start_date = today.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end_date = today
+    else:  # Tahun Ini
+        start_date = today.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        end_date = today
+    
+    # --- Key Metrics ---
+    st.markdown("---")
+    
+    # Calculate metrics
+    # Total Pemasukan (Sales/OUT transactions)
+    sales_transactions = session.query(TransactionHead).filter(
+        TransactionHead.type == 'OUT',
+        TransactionHead.company_id == company_id,
+        TransactionHead.date >= start_date,
+        TransactionHead.date <= end_date
+    ).all()
+    
+    total_pemasukan = sum([t.total_amount for t in sales_transactions])
+    total_transaksi_jual = len(sales_transactions)
+    
+    # Total Pengeluaran (Purchase/IN transactions)
+    purchase_transactions = session.query(TransactionHead).filter(
+        TransactionHead.type == 'IN',
+        TransactionHead.company_id == company_id,
+        TransactionHead.date >= start_date,
+        TransactionHead.date <= end_date
+    ).all()
+    
+    total_pengeluaran = sum([t.total_amount for t in purchase_transactions])
+    total_transaksi_beli = len(purchase_transactions)
+    
+    # Profit estimation (Revenue - Cost of Goods)
+    total_profit = 0
+    for sale in sales_transactions:
+        details = session.query(TransactionDetail).filter(TransactionDetail.head_id == sale.id).all()
+        cost_of_goods = 0
+        for d in details:
+            prod = session.query(Product).get(d.product_id)
+            if prod:
+                cost_of_goods += prod.price_buy * d.qty
+        total_profit += (sale.total_amount - cost_of_goods)
+    
+    # Total Products
+    total_products = session.query(Product).filter(Product.company_id == company_id).count()
+    
+    # Low Stock Items
+    low_stock_count = 0
+    stocks = session.query(Stock).filter(Stock.company_id == company_id).all()
+    for s in stocks:
+        prod = session.query(Product).get(s.product_id)
+        if prod and s.qty <= prod.stock_min:
+            low_stock_count += 1
+    
+    # Display Metrics in Columns
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        st.metric(
+            label="💰 Total Pemasukan",
+            value=f"Rp {total_pemasukan:,.0f}",
+            delta=f"{total_transaksi_jual} transaksi"
+        )
+    
+    with col2:
+        st.metric(
+            label="💸 Total Pengeluaran",
+            value=f"Rp {total_pengeluaran:,.0f}",
+            delta=f"{total_transaksi_beli} transaksi"
+        )
+    
+    with col3:
+        st.metric(
+            label="📈 Profit (Estimasi)",
+            value=f"Rp {total_profit:,.0f}",
+            delta=f"{((total_profit/total_pemasukan*100) if total_pemasukan > 0 else 0):.1f}% margin" if total_pemasukan > 0 else "0%"
+        )
+    
+    with col4:
+        st.metric(
+            label="📦 Total Produk",
+            value=total_products,
+            delta=f"{low_stock_count} low stock" if low_stock_count > 0 else "Stok Aman",
+            delta_color="inverse" if low_stock_count > 0 else "normal"
+        )
+    
+    st.markdown("---")
+    
+    # --- Charts Section ---
+    col_chart1, col_chart2 = st.columns(2)
+    
+    with col_chart1:
+        st.subheader("📊 Penjualan Harian")
+        
+        # Group sales by date
+        sales_by_date = {}
+        for sale in sales_transactions:
+            date_key = sale.date.strftime("%Y-%m-%d")
+            if date_key not in sales_by_date:
+                sales_by_date[date_key] = 0
+            sales_by_date[date_key] += sale.total_amount
+        
+        if sales_by_date:
+            df_sales = pd.DataFrame(list(sales_by_date.items()), columns=['Tanggal', 'Total'])
+            df_sales['Tanggal'] = pd.to_datetime(df_sales['Tanggal'])
+            df_sales = df_sales.sort_values('Tanggal')
+            
+            fig_sales = px.line(df_sales, x='Tanggal', y='Total', 
+                               markers=True,
+                               title="Trend Penjualan",
+                               labels={'Total': 'Total (Rp)', 'Tanggal': 'Tanggal'})
+            fig_sales.update_traces(line_color='#1f77b4', line_width=3)
+            st.plotly_chart(fig_sales, use_container_width=True)
+        else:
+            st.info("Belum ada data penjualan pada periode ini")
+    
+    with col_chart2:
+        st.subheader("🏆 Top 5 Produk Terlaris")
+        
+        # Get best selling products
+        product_sales = {}
+        for sale in sales_transactions:
+            details = session.query(TransactionDetail).filter(TransactionDetail.head_id == sale.id).all()
+            for d in details:
+                if d.product_id not in product_sales:
+                    product_sales[d.product_id] = {'qty': 0, 'revenue': 0}
+                product_sales[d.product_id]['qty'] += d.qty
+                product_sales[d.product_id]['revenue'] += d.subtotal
+        
+        if product_sales:
+            top_products = []
+            for pid, data in sorted(product_sales.items(), key=lambda x: x[1]['qty'], reverse=True)[:5]:
+                prod = session.query(Product).get(pid)
+                if prod:
+                    top_products.append({
+                        'Produk': prod.name,
+                        'Terjual': data['qty'],
+                        'Revenue': data['revenue']
+                    })
+            
+            if top_products:
+                df_top = pd.DataFrame(top_products)
+                fig_top = px.bar(df_top, x='Terjual', y='Produk', 
+                                orientation='h',
+                                title="Produk Terlaris (Qty)",
+                                labels={'Terjual': 'Jumlah Terjual', 'Produk': 'Nama Produk'},
+                                color='Terjual',
+                                color_continuous_scale='Blues')
+                st.plotly_chart(fig_top, use_container_width=True)
+            else:
+                st.info("Belum ada data produk terlaris")
+        else:
+            st.info("Belum ada data produk terlaris")
+    
+    # --- Additional Row of Charts ---
+    col_chart3, col_chart4 = st.columns(2)
+    
+    with col_chart3:
+        st.subheader("🔄 Perbandingan Pemasukan vs Pengeluaran")
+        
+        df_comparison = pd.DataFrame({
+            'Kategori': ['Pemasukan', 'Pengeluaran', 'Profit'],
+            'Jumlah': [total_pemasukan, total_pengeluaran, total_profit]
+        })
+        
+        fig_comp = go.Figure(data=[
+            go.Bar(name='Jumlah', x=df_comparison['Kategori'], y=df_comparison['Jumlah'],
+                  marker_color=['#2ecc71', '#e74c3c', '#3498db'])
+        ])
+        fig_comp.update_layout(title="Ringkasan Keuangan", yaxis_title="Jumlah (Rp)")
+        st.plotly_chart(fig_comp, use_container_width=True)
+    
+    with col_chart4:
+        st.subheader("📋 Status Stok Produk")
+        
+        stock_status = {'Stok Aman': 0, 'Low Stock': 0, 'Out of Stock': 0}
+        for s in stocks:
+            prod = session.query(Product).get(s.product_id)
+            if prod:
+                if s.qty == 0:
+                    stock_status['Out of Stock'] += 1
+                elif s.qty <= prod.stock_min:
+                    stock_status['Low Stock'] += 1
+                else:
+                    stock_status['Stok Aman'] += 1
+        
+        df_stock_status = pd.DataFrame(list(stock_status.items()), columns=['Status', 'Jumlah'])
+        
+        fig_stock = px.pie(df_stock_status, values='Jumlah', names='Status',
+                          title="Distribusi Status Stok",
+                          color='Status',
+                          color_discrete_map={'Stok Aman': '#2ecc71', 
+                                             'Low Stock': '#f39c12', 
+                                             'Out of Stock': '#e74c3c'})
+        st.plotly_chart(fig_stock, use_container_width=True)
+    
+    # --- Recent Transactions Table ---
+    st.markdown("---")
+    st.subheader("📝 Transaksi Terakhir")
+    
+    recent_transactions = session.query(TransactionHead).filter(
+        TransactionHead.company_id == company_id
+    ).order_by(TransactionHead.date.desc()).limit(10).all()
+    
+    if recent_transactions:
+        trx_data = []
+        for trx in recent_transactions:
+            partner = session.query(Partner).get(trx.partner_id) if trx.partner_id else None
+            trx_data.append({
+                'Invoice': trx.invoice_no,
+                'Tanggal': trx.date.strftime("%Y-%m-%d %H:%M"),
+                'Tipe': '🛒 Penjualan' if trx.type == 'OUT' else '📥 Pembelian',
+                'Partner': partner.name if partner else '-',
+                'Total': f"Rp {trx.total_amount:,.0f}"
+            })
+        
+        st.dataframe(pd.DataFrame(trx_data), use_container_width=True, hide_index=True)
+    else:
+        st.info("Belum ada transaksi")
+    
+    session.close()
+
 # --- Pages ---
 
 def reports_page():
@@ -59,6 +559,10 @@ def reports_page():
     tab1, tab2 = st.tabs(["Laporan Penjualan", "Laporan Stok"])
     session = get_session()
     company_id = st.session_state.company_id
+    
+    # Get company info for export
+    company = session.query(Company).get(company_id)
+    company_name = company.name if company else "Perusahaan"
 
     # --- Tab 1: Sales Report ---
     with tab1:
@@ -66,8 +570,8 @@ def reports_page():
 
         # Filter Date
         col1, col2 = st.columns(2)
-        start_date = col1.date_input("Mulai Tanggal", datetime.now())
-        end_date = col2.date_input("Sampai Tanggal", datetime.now())
+        start_date = col1.date_input("Mulai Tanggal", datetime.now(), key="sales_start")
+        end_date = col2.date_input("Sampai Tanggal", datetime.now(), key="sales_end")
 
         if start_date and end_date:
             # Convert to datetime for filtering
@@ -116,7 +620,49 @@ def reports_page():
                 m1.metric("Total Penjualan", f"Rp {total_sales:,.0f}")
                 m2.metric("Total Profit (Est)", f"Rp {total_profit:,.0f}")
 
-                st.dataframe(pd.DataFrame(data))
+                # Display data
+                df_sales = pd.DataFrame(data)
+                st.dataframe(df_sales)
+                
+                # Export Buttons
+                st.markdown("---")
+                st.subheader("📥 Export Laporan")
+                
+                col_exp1, col_exp2 = st.columns(2)
+                
+                with col_exp1:
+                    # Export to Excel
+                    df_export = df_sales.copy()
+                    df_export['Tanggal'] = df_export['Tanggal'].dt.strftime('%Y-%m-%d %H:%M:%S')
+                    df_export['Total'] = df_export['Total'].apply(lambda x: f"Rp {x:,.0f}")
+                    df_export['Profit (Est)'] = df_export['Profit (Est)'].apply(lambda x: f"Rp {x:,.0f}")
+                    
+                    excel_buffer = export_to_excel(
+                        df_export,
+                        sheet_name="Laporan Penjualan",
+                        company_name=company_name,
+                        report_title=f"Laporan Penjualan ({start_date.strftime('%d/%m/%Y')} - {end_date.strftime('%d/%m/%Y')})"
+                    )
+                    
+                    st.download_button(
+                        label="📊 Download Excel",
+                        data=excel_buffer,
+                        file_name=f"Laporan_Penjualan_{start_date.strftime('%Y%m%d')}-{end_date.strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True
+                    )
+                
+                with col_exp2:
+                    # Export to PDF
+                    pdf_buffer = export_sales_to_pdf(data, total_sales, total_profit, company_name, start_date, end_date)
+                    
+                    st.download_button(
+                        label="📄 Download PDF",
+                        data=pdf_buffer,
+                        file_name=f"Laporan_Penjualan_{start_date.strftime('%Y%m%d')}-{end_date.strftime('%Y%m%d')}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True
+                    )
             else:
                 st.info("Tidak ada data penjualan pada periode ini.")
 
@@ -148,6 +694,41 @@ def reports_page():
         # Highlight low stock
         if not df_stock.empty:
             st.dataframe(df_stock.style.apply(lambda x: ['background-color: #ffcccc' if x.Status == "Low Stock" else '' for i in x], axis=1))
+            
+            # Export Buttons
+            st.markdown("---")
+            st.subheader("📥 Export Laporan")
+            
+            col_exp1, col_exp2 = st.columns(2)
+            
+            with col_exp1:
+                # Export to Excel
+                excel_buffer = export_to_excel(
+                    df_stock,
+                    sheet_name="Laporan Stok",
+                    company_name=company_name,
+                    report_title=f"Laporan Stok Barang (Per {datetime.now().strftime('%d/%m/%Y')})"
+                )
+                
+                st.download_button(
+                    label="📊 Download Excel",
+                    data=excel_buffer,
+                    file_name=f"Laporan_Stok_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
+                )
+            
+            with col_exp2:
+                # Export to PDF
+                pdf_buffer = export_stock_to_pdf(data_stock, company_name)
+                
+                st.download_button(
+                    label="📄 Download PDF",
+                    data=pdf_buffer,
+                    file_name=f"Laporan_Stok_{datetime.now().strftime('%Y%m%d')}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True
+                )
         else:
             st.info("Belum ada data stok.")
 
@@ -309,7 +890,7 @@ def pos_page():
 def transactions_page():
     st.title("Transaksi Back Office")
 
-    tab1, tab2 = st.tabs(["Pembelian (IN)", "Penjualan B2B (OUT)"])
+    tab1, tab2, tab3 = st.tabs(["Pembelian (IN)", "Penjualan B2B (OUT)", "Riwayat Transaksi"])
     session = get_session()
     company_id = st.session_state.company_id
     user_id = st.session_state.user_id
@@ -599,6 +1180,200 @@ def transactions_page():
                         session.rollback()
                         st.error(f"Error: {e}")
 
+    # --- Tab 3: Riwayat Transaksi ---
+    with tab3:
+        st.subheader("📜 Riwayat Transaksi")
+        
+        # Filter Section
+        col_f1, col_f2, col_f3 = st.columns(3)
+        
+        with col_f1:
+            filter_type = st.selectbox(
+                "Tipe Transaksi",
+                ["Semua", "Pembelian (IN)", "Penjualan (OUT)"],
+                key="filter_type"
+            )
+        
+        with col_f2:
+            date_from = st.date_input("Dari Tanggal", value=datetime.now() - timedelta(days=30))
+        
+        with col_f3:
+            date_to = st.date_input("Sampai Tanggal", value=datetime.now())
+        
+        # Search
+        search_invoice = st.text_input("🔍 Cari Invoice No", key="search_invoice")
+        
+        st.markdown("---")
+        
+        # Build query
+        query = session.query(TransactionHead).filter(
+            TransactionHead.company_id == company_id
+        )
+        
+        # Apply filters
+        if filter_type == "Pembelian (IN)":
+            query = query.filter(TransactionHead.type == 'IN')
+        elif filter_type == "Penjualan (OUT)":
+            query = query.filter(TransactionHead.type == 'OUT')
+        
+        # Date filter
+        if date_from:
+            start_dt = datetime.combine(date_from, datetime.min.time())
+            query = query.filter(TransactionHead.date >= start_dt)
+        
+        if date_to:
+            end_dt = datetime.combine(date_to, datetime.max.time())
+            query = query.filter(TransactionHead.date <= end_dt)
+        
+        # Search filter
+        if search_invoice:
+            query = query.filter(TransactionHead.invoice_no.ilike(f"%{search_invoice}%"))
+        
+        # Order by newest first
+        transactions = query.order_by(TransactionHead.date.desc()).all()
+        
+        # Display summary
+        st.info(f"Ditemukan **{len(transactions)}** transaksi")
+        
+        if transactions:
+            # Prepare data for table
+            trx_list = []
+            for trx in transactions:
+                partner = session.query(Partner).get(trx.partner_id) if trx.partner_id else None
+                warehouse = session.query(Warehouse).get(trx.warehouse_id) if trx.warehouse_id else None
+                user = session.query(User).get(trx.user_id) if trx.user_id else None
+                
+                trx_list.append({
+                    "ID": trx.id,
+                    "Invoice": trx.invoice_no,
+                    "Tanggal": trx.date.strftime("%Y-%m-%d %H:%M:%S"),
+                    "Tipe": "🛒 Penjualan" if trx.type == 'OUT' else "📥 Pembelian",
+                    "Partner": partner.name if partner else "-",
+                    "Gudang": warehouse.name if warehouse else "-",
+                    "Total": f"Rp {trx.total_amount:,.0f}",
+                    "User": user.username if user else "-"
+                })
+            
+            df_trx = pd.DataFrame(trx_list)
+            
+            # Display table with selection
+            st.dataframe(
+                df_trx[["Invoice", "Tanggal", "Tipe", "Partner", "Gudang", "Total", "User"]],
+                use_container_width=True,
+                hide_index=True
+            )
+            
+            st.markdown("---")
+            st.subheader("📋 Detail Transaksi")
+            
+            # Select transaction to view detail
+            invoice_options = {t["Invoice"]: t["ID"] for t in trx_list}
+            selected_invoice = st.selectbox(
+                "Pilih Invoice untuk melihat detail",
+                options=list(invoice_options.keys()),
+                key="selected_invoice"
+            )
+            
+            if selected_invoice:
+                trx_id = invoice_options[selected_invoice]
+                trx_detail = session.query(TransactionHead).get(trx_id)
+                
+                if trx_detail:
+                    # Display transaction header info
+                    col_d1, col_d2, col_d3 = st.columns(3)
+                    
+                    with col_d1:
+                        st.markdown(f"**Invoice:** {trx_detail.invoice_no}")
+                        st.markdown(f"**Tanggal:** {trx_detail.date.strftime('%Y-%m-%d %H:%M:%S')}")
+                    
+                    with col_d2:
+                        trx_type = "🛒 Penjualan (OUT)" if trx_detail.type == 'OUT' else "📥 Pembelian (IN)"
+                        st.markdown(f"**Tipe:** {trx_type}")
+                        
+                        partner = session.query(Partner).get(trx_detail.partner_id) if trx_detail.partner_id else None
+                        partner_type = "Customer" if trx_detail.type == 'OUT' else "Vendor"
+                        st.markdown(f"**{partner_type}:** {partner.name if partner else '-'}")
+                    
+                    with col_d3:
+                        warehouse = session.query(Warehouse).get(trx_detail.warehouse_id) if trx_detail.warehouse_id else None
+                        st.markdown(f"**Gudang:** {warehouse.name if warehouse else '-'}")
+                        
+                        if trx_detail.payment_method:
+                            st.markdown(f"**Payment:** {trx_detail.payment_method}")
+                    
+                    st.markdown("---")
+                    
+                    # Get transaction details (items)
+                    details = session.query(TransactionDetail).filter(
+                        TransactionDetail.head_id == trx_detail.id
+                    ).all()
+                    
+                    if details:
+                        st.markdown("**Item Transaksi:**")
+                        
+                        detail_data = []
+                        total_items = 0
+                        total_qty = 0
+                        
+                        for idx, d in enumerate(details, 1):
+                            product = session.query(Product).get(d.product_id)
+                            
+                            detail_data.append({
+                                "No": idx,
+                                "SKU": product.sku if product else "-",
+                                "Nama Produk": product.name if product else "-",
+                                "Qty": d.qty,
+                                "Harga Satuan": f"Rp {d.price:,.0f}",
+                                "Subtotal": f"Rp {d.subtotal:,.0f}"
+                            })
+                            
+                            total_items += 1
+                            total_qty += d.qty
+                        
+                        df_detail = pd.DataFrame(detail_data)
+                        st.dataframe(df_detail, use_container_width=True, hide_index=True)
+                        
+                        # Summary
+                        st.markdown("---")
+                        col_s1, col_s2, col_s3 = st.columns(3)
+                        
+                        with col_s1:
+                            st.metric("Total Item", total_items)
+                        
+                        with col_s2:
+                            st.metric("Total Qty", total_qty)
+                        
+                        with col_s3:
+                            st.metric("Total Transaksi", f"Rp {trx_detail.total_amount:,.0f}")
+                        
+                        # Calculate profit if sales
+                        if trx_detail.type == 'OUT':
+                            cost_total = 0
+                            for d in details:
+                                product = session.query(Product).get(d.product_id)
+                                if product:
+                                    cost_total += product.price_buy * d.qty
+                            
+                            profit = trx_detail.total_amount - cost_total
+                            margin = (profit / trx_detail.total_amount * 100) if trx_detail.total_amount > 0 else 0
+                            
+                            st.markdown("---")
+                            st.markdown("**Analisis Profit (Estimasi):**")
+                            col_p1, col_p2, col_p3 = st.columns(3)
+                            
+                            with col_p1:
+                                st.metric("HPP (Cost)", f"Rp {cost_total:,.0f}")
+                            
+                            with col_p2:
+                                st.metric("Profit", f"Rp {profit:,.0f}")
+                            
+                            with col_p3:
+                                st.metric("Margin", f"{margin:.1f}%")
+                    else:
+                        st.warning("Tidak ada detail item untuk transaksi ini")
+        else:
+            st.info("Tidak ada transaksi ditemukan dengan filter yang dipilih")
+
     session.close()
 
 def master_data_page():
@@ -664,15 +1439,46 @@ def master_data_page():
                         st.rerun()
 
         # List Products
+        st.markdown("---")
+        st.markdown("#### Daftar Produk")
+        
         products = session.query(Product).filter(Product.company_id == company_id).all()
-        data = []
-        for p in products:
-            c_name = next((c.name for c in categories if c.id == p.category_id), "-")
-            u_name = next((u.name for u in uoms if u.id == p.uom_id), "-")
-            data.append([p.sku, p.name, c_name, u_name, p.price_buy, p.price_sell, p.stock_min])
-
-        df_prod = pd.DataFrame(data, columns=["SKU", "Nama", "Kategori", "Satuan", "Harga Beli", "Harga Jual", "Min Stok"])
-        st.dataframe(df_prod, use_container_width=True)
+        
+        if products:
+            for p in products:
+                c_name = next((c.name for c in categories if c.id == p.category_id), "-")
+                u_name = next((u.name for u in uoms if u.id == p.uom_id), "-")
+                
+                col_info, col_action = st.columns([5, 1])
+                
+                with col_info:
+                    st.markdown(f"**{p.sku}** - {p.name} | Kategori: {c_name} | Satuan: {u_name} | Beli: Rp {p.price_buy:,.0f} | Jual: Rp {p.price_sell:,.0f} | Min: {p.stock_min}")
+                
+                with col_action:
+                    if st.button("🗑️ Hapus", key=f"del_prod_{p.id}"):
+                        try:
+                            # Check if product has transactions
+                            has_transactions = session.query(TransactionDetail).filter(
+                                TransactionDetail.product_id == p.id
+                            ).first()
+                            
+                            if has_transactions:
+                                st.error(f"Produk {p.sku} tidak dapat dihapus karena sudah ada transaksi.")
+                            else:
+                                # Delete stock entries first
+                                session.query(Stock).filter(Stock.product_id == p.id).delete()
+                                session.delete(p)
+                                session.commit()
+                                st.success(f"Produk {p.sku} berhasil dihapus!")
+                                time.sleep(0.5)
+                                st.rerun()
+                        except Exception as e:
+                            session.rollback()
+                            st.error(f"Error: {e}")
+                
+                st.divider()
+        else:
+            st.info("Belum ada produk.")
 
     # --- Tab 2: Warehouses ---
     with tab2:
@@ -687,8 +1493,40 @@ def master_data_page():
                 st.success("Gudang berhasil ditambahkan")
                 st.rerun()
 
+        st.markdown("---")
+        st.markdown("#### Daftar Gudang")
+        
         warehouses = session.query(Warehouse).filter(Warehouse.company_id == company_id).all()
-        st.dataframe(pd.DataFrame([(w.name, w.location) for w in warehouses], columns=["Nama", "Lokasi"]), use_container_width=True)
+        
+        if warehouses:
+            for w in warehouses:
+                col_info, col_action = st.columns([5, 1])
+                
+                with col_info:
+                    st.markdown(f"**{w.name}** - {w.location if w.location else 'Lokasi tidak diisi'}")
+                
+                with col_action:
+                    if st.button("🗑️ Hapus", key=f"del_wh_{w.id}"):
+                        try:
+                            # Check if warehouse has stock or transactions
+                            has_stock = session.query(Stock).filter(Stock.warehouse_id == w.id).first()
+                            has_trx = session.query(TransactionHead).filter(TransactionHead.warehouse_id == w.id).first()
+                            
+                            if has_stock or has_trx:
+                                st.error(f"Gudang {w.name} tidak dapat dihapus karena masih ada stok atau transaksi.")
+                            else:
+                                session.delete(w)
+                                session.commit()
+                                st.success(f"Gudang {w.name} berhasil dihapus!")
+                                time.sleep(0.5)
+                                st.rerun()
+                        except Exception as e:
+                            session.rollback()
+                            st.error(f"Error: {e}")
+                
+                st.divider()
+        else:
+            st.info("Belum ada gudang.")
 
     # --- Tab 3: Categories & UOM ---
     with tab3:
@@ -703,8 +1541,31 @@ def master_data_page():
                     session.add(Category(name=c_name, company_id=company_id))
                     session.commit()
                     st.rerun()
+            
             cats = session.query(Category).filter(Category.company_id == company_id).all()
-            st.table(pd.DataFrame([c.name for c in cats], columns=["Nama Kategori"]))
+            
+            if cats:
+                for cat in cats:
+                    col_c1, col_c2 = st.columns([4, 1])
+                    with col_c1:
+                        st.write(cat.name)
+                    with col_c2:
+                        if st.button("🗑️", key=f"del_cat_{cat.id}"):
+                            try:
+                                has_products = session.query(Product).filter(Product.category_id == cat.id).first()
+                                if has_products:
+                                    st.error(f"Kategori {cat.name} masih digunakan produk.")
+                                else:
+                                    session.delete(cat)
+                                    session.commit()
+                                    st.success(f"Kategori {cat.name} dihapus!")
+                                    time.sleep(0.3)
+                                    st.rerun()
+                            except Exception as e:
+                                session.rollback()
+                                st.error(f"Error: {e}")
+            else:
+                st.info("Belum ada kategori.")
 
         with col_sub:
             st.markdown("#### Sub Kategori")
@@ -728,17 +1589,28 @@ def master_data_page():
                         st.error("Pilih Kategori dan isi Nama Sub.")
 
             # List Subcategories
-            # We need to join manually or query
             from database import Subcategory
             subcats = session.query(Subcategory).filter(Subcategory.company_id == company_id).all()
 
-            # Helper to find cat name
-            sub_data = []
-            for sc in subcats:
-                p_cat = next((c.name for c in cats if c.id == sc.category_id), "-")
-                sub_data.append([p_cat, sc.name])
-
-            st.table(pd.DataFrame(sub_data, columns=["Induk", "Sub Kategori"]))
+            if subcats:
+                for sc in subcats:
+                    p_cat = next((c.name for c in cats if c.id == sc.category_id), "-")
+                    col_s1, col_s2 = st.columns([4, 1])
+                    with col_s1:
+                        st.write(f"{p_cat} → {sc.name}")
+                    with col_s2:
+                        if st.button("🗑️", key=f"del_subcat_{sc.id}"):
+                            try:
+                                session.delete(sc)
+                                session.commit()
+                                st.success(f"Sub kategori {sc.name} dihapus!")
+                                time.sleep(0.3)
+                                st.rerun()
+                            except Exception as e:
+                                session.rollback()
+                                st.error(f"Error: {e}")
+            else:
+                st.info("Belum ada sub kategori.")
 
         with col_uom:
             st.markdown("#### Satuan (UOM)")
@@ -748,8 +1620,31 @@ def master_data_page():
                     session.add(UOM(name=u_name, company_id=company_id))
                     session.commit()
                     st.rerun()
+            
             uoms = session.query(UOM).filter(UOM.company_id == company_id).all()
-            st.table(pd.DataFrame([u.name for u in uoms], columns=["Nama Satuan"]))
+            
+            if uoms:
+                for uom in uoms:
+                    col_u1, col_u2 = st.columns([4, 1])
+                    with col_u1:
+                        st.write(uom.name)
+                    with col_u2:
+                        if st.button("🗑️", key=f"del_uom_{uom.id}"):
+                            try:
+                                has_products = session.query(Product).filter(Product.uom_id == uom.id).first()
+                                if has_products:
+                                    st.error(f"Satuan {uom.name} masih digunakan produk.")
+                                else:
+                                    session.delete(uom)
+                                    session.commit()
+                                    st.success(f"Satuan {uom.name} dihapus!")
+                                    time.sleep(0.3)
+                                    st.rerun()
+                            except Exception as e:
+                                session.rollback()
+                                st.error(f"Error: {e}")
+            else:
+                st.info("Belum ada satuan.")
 
     # --- Tab 4: Partners ---
     with tab4:
@@ -765,8 +1660,42 @@ def master_data_page():
                 st.success("Partner ditambahkan")
                 st.rerun()
 
+        st.markdown("---")
+        st.markdown("#### Daftar Partner")
+        
         partners = session.query(Partner).filter(Partner.company_id == company_id).all()
-        st.dataframe(pd.DataFrame([(p.type, p.name, p.phone) for p in partners], columns=["Tipe", "Nama", "Telepon"]), use_container_width=True)
+        
+        if partners:
+            for p in partners:
+                col_info, col_action = st.columns([5, 1])
+                
+                with col_info:
+                    icon = "🏭" if p.type == "vendor" else "👤"
+                    st.markdown(f"{icon} **{p.name}** ({p.type.upper()}) - {p.phone if p.phone else 'No telepon tidak diisi'}")
+                
+                with col_action:
+                    if st.button("🗑️ Hapus", key=f"del_partner_{p.id}"):
+                        try:
+                            # Check if partner has transactions
+                            has_trx = session.query(TransactionHead).filter(
+                                TransactionHead.partner_id == p.id
+                            ).first()
+                            
+                            if has_trx:
+                                st.error(f"Partner {p.name} tidak dapat dihapus karena sudah ada transaksi.")
+                            else:
+                                session.delete(p)
+                                session.commit()
+                                st.success(f"Partner {p.name} berhasil dihapus!")
+                                time.sleep(0.5)
+                                st.rerun()
+                        except Exception as e:
+                            session.rollback()
+                            st.error(f"Error: {e}")
+                
+                st.divider()
+        else:
+            st.info("Belum ada partner.")
 
     # --- Tab 5: Company Settings ---
     with tab5:
@@ -847,8 +1776,7 @@ def main():
     selected_page = sidebar_menu()
 
     if selected_page == "Dashboard":
-        st.title("Dashboard")
-        st.write("Selamat datang di Sistem Manajemen ATK.")
+        dashboard_page()
     elif selected_page == "POS (Kasir)":
         pos_page()
     elif selected_page == "Transaksi":
